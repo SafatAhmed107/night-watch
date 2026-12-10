@@ -34,11 +34,13 @@ request ─► JSON parse ─► validate (400s) ─► session / account checks
 ### Rule translation
 1. **Outcome** (decision, reason, freeze, stop) is extracted deterministically from the fixed
    words the desk always uses.
-2. **Condition** is translated by **Claude** (`claude-opus-5-5`, low effort) with the official
-   language reference and keyword table as a cached system prompt. Two translations run in parallel and a
+2. **Condition** is translated by an LLM, **DeepSeek** (`deepseek-chat`, JSON mode, temperature 0)
+   or **Claude** (`claude-opus-5-5`) if an Anthropic key is set, with the official language
+   reference and keyword table as the system prompt. Two translations run in parallel and a
    third breaks ties; results are validated and cached by text.
 3. An **offline parser** translates the same text with no network. It is used when no API key is set,
-   when the API is slow (5 s deadline) or down, and is logged when it disagrees with Claude.
+   when the API is slow (5.5 s deadline) or down, and is logged when it disagrees with the LLM.
+   A translation that missed the deadline still finishes in the background and is used for later nights.
 4. A rule that cannot be translated at all never matches, but the rest of the ruleset keeps
    working (no ruleset-wide 422).
 
@@ -56,24 +58,26 @@ fraud reasons in evaluation order, without duplicates (`["NONE"]` if none).
 ## Run locally
 ```bash
 npm install
-ANTHROPIC_API_KEY=sk-ant-... npm start      # key optional: offline parser works without it
+DEEPSEEK_API_KEY=... npm start              # key optional: offline parser works without it
 npm test                                    # Night 0 replay + edge cases + parser corpus
 node test/remote.js https://your-app.onrender.com   # check a deployed service
 ```
-Environment: `PORT` (default 8080), `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `CLAUDE_EFFORT`, `LLM_TIMEOUT_MS`.
+Environment: see `.env.example` (`DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `LLM_TIMEOUT_MS`, `PORT`, ...).
 
 ## Deploy
 Any always-on host with **exactly one instance** (state lives in memory). Not serverless.
 `Dockerfile`, `render.yaml` (Render) and `railway.json` (Railway) are included.
+Deployed on the Render free plan; the service pings its own public URL every 5 minutes
+(`RENDER_EXTERNAL_URL`) so it never idles to sleep.
 
 ## Tech stack
 - Node.js 22, built-in `http` module, all state in memory
-- `@anthropic-ai/sdk` — Claude API for rule translation
+- DeepSeek API (OpenAI-compatible, via `fetch`) for rule translation; `@anthropic-ai/sdk` optional
 - Docker for deployment
 
 ## AI tools used
 - **Claude Code** (Anthropic): AI coding assistant used to build this repository
-- **Claude API** (`claude-opus-5-5`): translates rule texts at runtime
+- **DeepSeek API** (`deepseek-chat`): translates rule texts at runtime (Claude API supported as an alternative)
 
 ## Credits
 Problem statement, rule language and keyword table: RUET CSE Fest 2K27 organisers.

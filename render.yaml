@@ -2,11 +2,11 @@ services:
   - type: web
     name: night-watch
     runtime: node
-    plan: starter          # always-on; the free plan sleeps when idle
+    plan: free             # keep-alive self-ping (RENDER_EXTERNAL_URL) stops idle sleep
     buildCommand: npm ci --omit=dev
     startCommand: node src/server.js
     healthCheckPath: /health
     numInstances: 1        # state is in memory: exactly one instance
     envVars:
-      - key: ANTHROPIC_API_KEY
+      - key: DEEPSEEK_API_KEY
         sync: false

@@ -99,7 +99,18 @@ process.on('unhandledRejection', (e) => console.error('unhandledRejection', e));
 
 if (require.main === module) {
   const port = Number(process.env.PORT) || 8080;
-  server.listen(port, '0.0.0.0', () => console.log(`night-watch listening on :${port}`));
+  server.listen(port, '0.0.0.0', () => {
+    const { provider } = require('./rules/compile');
+    console.log(`night-watch listening on :${port}; rule translator: ${provider() || 'offline parser only'}`);
+  });
+  // Keep-alive: free hosting sleeps after ~15 idle minutes. Pinging our own public URL every
+  // 5 minutes keeps the service (and its in-memory nights) awake for the whole evaluation.
+  const selfUrl = process.env.KEEPALIVE_URL || process.env.RENDER_EXTERNAL_URL;
+  if (selfUrl) {
+    setInterval(() => {
+      fetch(selfUrl.replace(/\/+$/, '') + '/health').catch((e) => console.warn('keep-alive ping failed', e.message));
+    }, 5 * 60 * 1000).unref();
+  }
 }
 
 module.exports = { server, decide, nights };

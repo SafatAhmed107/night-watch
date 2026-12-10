@@ -16,12 +16,22 @@ const { parseRuleText } = require('./parser');
 
 const REFERENCE = fs.readFileSync(path.join(__dirname, 'reference.txt'), 'utf8');
 const MODEL = process.env.CLAUDE_MODEL || 'claude-opus-5-5';
-const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS) || 5000;
+const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS) || 5500;
+
+// Translator provider: Claude if an Anthropic key is set, else DeepSeek if its key is set,
+// else none (offline parser only).
+const DEEPSEEK_URL = (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '') + '/chat/completions';
+const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
+
+function provider() {
+  if (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN) return 'claude';
+  if (process.env.DEEPSEEK_API_KEY) return 'deepseek';
+  return null;
+}
 
 let client = null;
 function getClient() {
   if (client) return client;
-  if (!process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_AUTH_TOKEN) return null;
   const Anthropic = require('@anthropic-ai/sdk');
   const Ctor = Anthropic.default || Anthropic;
   client = new Ctor({ maxRetries: 1, timeout: LLM_TIMEOUT_MS });
@@ -138,9 +148,41 @@ function extractJson(s) {
   return JSON.parse(s.slice(a, b + 1));
 }
 
+async function deepseekTranslate(text) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS * 3);
+  try {
+    const r = await fetch(DEEPSEEK_URL, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}` },
+      body: JSON.stringify({
+        model: DEEPSEEK_MODEL,
+        temperature: 0,
+        max_tokens: 2000,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: SYSTEM },
+          { role: 'user', content: `Rule text:\n${text}` },
+        ],
+      }),
+    });
+    if (!r.ok) throw new Error(`DeepSeek HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`);
+    const data = await r.json();
+    const out = data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content || '' : '';
+    const j = extractJson(out);
+    if (!validCondition(j.when)) throw new Error('invalid condition from model');
+    return j;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function llmTranslate(text) {
+  const p = provider();
+  if (p === 'deepseek') return deepseekTranslate(text);
+  if (p !== 'claude') throw new Error('no LLM key configured');
   const c = getClient();
-  if (!c) throw new Error('no ANTHROPIC_API_KEY configured');
   const resp = await c.messages.create({
     model: MODEL,
     max_tokens: 8000,
@@ -189,15 +231,19 @@ async function compileText(text) {
   // 2. Claude translation
   let llm = null;
   let llmErr = null;
-  if (getClient()) {
+  let lateLlm = null;
+  if (provider()) {
+    const running = llmCondition(text);
+    running.catch(() => {});
     try {
       // Hard deadline: the whole request must be answered within 8 s.
       llm = await Promise.race([
-        llmCondition(text),
+        running,
         new Promise((_, rej) => setTimeout(() => rej(new Error('LLM deadline')), LLM_TIMEOUT_MS).unref()),
       ]);
     } catch (e) {
       llmErr = e;
+      if (e.message === 'LLM deadline') lateLlm = running; // let it finish for later nights
     }
   }
 
@@ -228,11 +274,21 @@ async function compileText(text) {
     console.error('[compile] outcome not determined; rule will never match:', text);
     return { when: { any: [] }, then: { decision: 'APPROVE', reason: 'NONE', freeze: false }, stop: false };
   }
-  return {
+  const result = {
     when: normalizeCondition(when),
     then: { decision, reason, freeze: decision === 'DECLINE' && outcome.freeze === true },
     stop,
   };
+  if (lateLlm) {
+    // The model was too slow this time: once it answers, later nights use its translation.
+    lateLlm
+      .then((l) => {
+        if (canonical(l.when) !== canonical(when)) console.warn('[compile] late LLM translation replaces parser for later nights:', text);
+        cache.set(text, Promise.resolve({ ...result, when: normalizeCondition(l.when) }));
+      })
+      .catch(() => {});
+  }
+  return result;
 }
 
 function compileTextCached(text) {
@@ -257,4 +313,4 @@ async function compileRuleset(rs) {
   return { version: rs.version, default: rs.default, rules: compiled };
 }
 
-module.exports = { compileRuleset, compileText, extractOutcome, llmTranslate, _cache: cache };
+module.exports = { provider, compileRuleset, compileText, extractOutcome, llmTranslate, _cache: cache };
