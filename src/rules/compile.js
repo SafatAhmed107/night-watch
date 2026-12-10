@@ -16,7 +16,7 @@ const { parseRuleText } = require('./parser');
 
 const REFERENCE = fs.readFileSync(path.join(__dirname, 'reference.txt'), 'utf8');
 const MODEL = process.env.CLAUDE_MODEL || 'claude-opus-5-5';
-const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS) || 5500;
+const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS) || 4000;
 
 // Translator provider: Claude if an Anthropic key is set, else DeepSeek if its key is set,
 // else none (offline parser only).

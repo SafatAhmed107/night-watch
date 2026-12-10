@@ -39,7 +39,7 @@ request ─► JSON parse ─► validate (400s) ─► session / account checks
    reference and keyword table as the system prompt. Two translations run in parallel and a
    third breaks ties; results are validated and cached by text.
 3. An **offline parser** translates the same text with no network. It is used when no API key is set,
-   when the API is slow (5.5 s deadline) or down, and is logged when it disagrees with the LLM.
+   when the API is slow (4 s deadline) or down, and is logged when it disagrees with the LLM.
    A translation that missed the deadline still finishes in the background and is used for later nights.
 4. A rule that cannot be translated at all never matches, but the rest of the ruleset keeps
    working (no ruleset-wide 422).
