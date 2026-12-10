@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: night-watch
+    runtime: node
+    plan: starter          # always-on; the free plan sleeps when idle
+    buildCommand: npm ci --omit=dev
+    startCommand: node src/server.js
+    healthCheckPath: /health
+    numInstances: 1        # state is in memory: exactly one instance
+    envVars:
+      - key: ANTHROPIC_API_KEY
+        sync: false

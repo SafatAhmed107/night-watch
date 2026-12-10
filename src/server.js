@@ -93,6 +93,10 @@ setInterval(() => {
   for (const [id, n] of nights) if (n.lastTouched < cutoff && n.buffer.size === 0) nights.delete(id);
 }, 10 * 60 * 1000).unref();
 
+// Never let one bad request take the whole service down during the 48 h evaluation.
+process.on('uncaughtException', (e) => console.error('uncaughtException', e));
+process.on('unhandledRejection', (e) => console.error('unhandledRejection', e));
+
 if (require.main === module) {
   const port = Number(process.env.PORT) || 8080;
   server.listen(port, '0.0.0.0', () => console.log(`night-watch listening on :${port}`));
