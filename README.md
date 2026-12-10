@@ -58,6 +58,7 @@ fraud reasons in evaluation order, without duplicates (`["NONE"]` if none).
 npm install
 ANTHROPIC_API_KEY=sk-ant-... npm start      # key optional: offline parser works without it
 npm test                                    # Night 0 replay + edge cases + parser corpus
+node test/remote.js https://your-app.onrender.com   # check a deployed service
 ```
 Environment: `PORT` (default 8080), `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `CLAUDE_EFFORT`, `LLM_TIMEOUT_MS`.
 
