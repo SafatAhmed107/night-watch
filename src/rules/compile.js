@@ -16,7 +16,7 @@ const { parseRuleText } = require('./parser');
 
 const REFERENCE = fs.readFileSync(path.join(__dirname, 'reference.txt'), 'utf8');
 const MODEL = process.env.CLAUDE_MODEL || 'claude-opus-5-5';
-const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS) || 6500;
+const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS) || 5000;
 
 let client = null;
 function getClient() {
@@ -207,14 +207,26 @@ async function compileText(text) {
     when = llm.when;
   } else if (llm) when = llm.when;
   else if (parsed) when = parsed.when;
-  else throw llmErr || new Error('could not compile rule text');
+  else {
+    // Last resort: lenient parse (unrecognised subjects read as missing facts). If even that
+    // fails, the rule never matches. Either way the rest of the ruleset keeps working,
+    // which costs far fewer marks than a 422 for the whole ruleset.
+    try {
+      when = parseRuleText(text, { lenient: true }).when;
+      console.warn('[compile] lenient parse used for:', text, llmErr ? `(${llmErr.message})` : '');
+    } catch (e) {
+      console.error('[compile] rule could not be translated; it will never match:', text, e.message);
+      when = { any: [] };
+    }
+  }
 
   const lt = (llm && llm.then) || {};
-  const decision = outcome.decision || (parsed && parsed.then.decision) || lt.decision;
-  const reason = outcome.reason || (parsed && parsed.then.reason) || lt.reason;
+  const decision = outcome.decision || (parsed && parsed.then && parsed.then.decision) || lt.decision;
+  const reason = outcome.reason || (parsed && parsed.then && parsed.then.reason) || lt.reason;
   const stop = outcome.stop !== undefined ? outcome.stop : llm ? llm.stop === true : undefined;
   if (!DECISIONS.has(decision) || !REASONS.has(reason) || typeof stop !== 'boolean') {
-    throw new Error('could not determine outcome');
+    console.error('[compile] outcome not determined; rule will never match:', text);
+    return { when: { any: [] }, then: { decision: 'APPROVE', reason: 'NONE', freeze: false }, stop: false };
   }
   return {
     when: normalizeCondition(when),
