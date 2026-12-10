@@ -269,13 +269,18 @@ function comparator(s) {
     ['lte', new RegExp(`\\b(?:no more than|at most)\\s+${N}`, 'i')],
     ['gt', new RegExp(`\\bmore than\\s+${N}`, 'i')],
     ['lt', new RegExp(`\\b(?:less|fewer) than\\s+${N}`, 'i')],
-    ['gte', new RegExp(`\\b${N}${unit}\\s+or more\\b`, 'i')],
-    ['lte', new RegExp(`\\b${N}${unit}\\s+or (?:less|fewer)\\b`, 'i')],
-    ['gte', new RegExp(`\\b${N}${unit}\\s+(?:ago\\s+)?or (?:longer|earlier|more)\\b`, 'i')],
-    ['lte', new RegExp(`\\b${N}${unit}\\s+ago\\s+or (?:less|fewer)\\b`, 'i')],
+    ['gte', new RegExp(`(?<![\\w-])${N}${unit}\\s+or more\\b`, 'i')],
+    ['lte', new RegExp(`(?<![\\w-])${N}${unit}\\s+or (?:less|fewer)\\b`, 'i')],
+    ['gte', new RegExp(`(?<![\\w-])${N}${unit}\\s+(?:ago\\s+)?or (?:longer|earlier|more)\\b`, 'i')],
+    ['lte', new RegExp(`(?<![\\w-])${N}${unit}\\s+ago\\s+or (?:less|fewer)\\b`, 'i')],
   ];
   // a number that belongs to a window ("in the 10 minutes before") is not the compared value
-  const scrub = s.replace(/\b(?:in|within|during|over) the (?:last |past )?\d+ minutes(?: before (?:this|it|the current)(?: one| event| payment)?)?/gi, (x) => x.replace(/\d+/, 'W'));
+  const scrub0 = s
+    .replace(/\b(of|worth|for)\s+(?:at least|no less than)\s+10000(\s*taka)?/gi, '$1 at-least-BIG$2')
+    .replace(/\b(of|worth|for)\s+10000(\s*taka)?\s+or more/gi, '$1 BIG$2 or-more')
+    .replace(/\b(of|worth|for)\s+(?:at most|no more than)\s+100(\s*taka)?/gi, '$1 at-most-SMALL$2')
+    .replace(/\b(of|worth|for)\s+100(\s*taka)?\s+or less/gi, '$1 SMALL$2 or-less');
+  const scrub = scrub0.replace(/\b(?:in|within|during|over) the (?:last |past )?\d+ minutes(?: before (?:this|it|the current)(?: one| event| payment)?)?/gi, (x) => x.replace(/\d+/, 'W'));
   for (const [op, re] of numPats) {
     const m = re.exec(scrub);
     if (m) return { subject: scrub.slice(0, m.index) + ' ' + scrub.slice(m.index + m[0].length), op, num: Number(m[1]), whole: s };
@@ -310,12 +315,13 @@ function identify(subjRaw, wholeRaw, ctx) {
   if (/\bsim\b/.test(full) && /swap/.test(full)) add('f.mins_since_sim_swap');
   else if (/password/.test(full) && /reset/.test(full)) add(/method|how .* reset|by what|way/.test(full) ? 'f.last_reset_method' : 'f.mins_since_reset');
   else if (/device change|changed (?:their|the|his|her) device|moved (?:the|their) account|switched (?:to a new )?device|new device/.test(full) && !/same device|this device/.test(full)) {
-    add(/new device(?:'s)? (?:id|identifier)|the new device (?:is|was)|device (?:they|the customer) (?:moved|switched) to/.test(full) && !sinceish ? 'f.new_device' : 'f.mins_since_device_change');
+    add(/new device(?:'s)? (?:id|identifier)|the new device\b|device (?:they|the customer) (?:moved|switched) to/.test(full) && !sinceish ? 'f.new_device' : 'f.mins_since_device_change');
   } else if (/beneficiar|saved (?:this|the) payee|added (?:this|the) payee/.test(full)) add('counterparty.mins_since_beneficiary_add');
   else if (/log ?in|logged in|log-in/.test(full)) {
     const failed = /fail|unsuccessful|wrong/.test(full);
     const success = /success(?:ful(?:ly)?)?\b/.test(full) && !failed;
-    if (/same device|this device|the device/.test(full) && failed && w === 30) add('f.dev_fail_30m');
+    if (distinct && /customers|people|persons|users/.test(full)) add(w === 60 ? 'f.dev_people_60m' : 'undefined.dev_people_window');
+    else if (/same device|this device|the device/.test(full) && failed && w === 30) add('f.dev_fail_30m');
     else if (distinct && /devices?/.test(full) && w === 60) add('f.devices_60m');
     else if (failed && w !== null) {
       if ([20, 30, 45, 60].includes(w)) add(`f.failed_logins_${w}m`);
@@ -425,6 +431,25 @@ function leaf(text, ctx) {
   // phrasing shortcuts that carry their own comparison
   const low = s.toLowerCase();
   let m;
+  // "whether <boolean fact> equals <value>" — the desk's way of naming a boolean fact
+  m = /^whether (.+?) (?:equals|is equal to|is) (true|false|null|the number -?\d+|the string QQ\d+QQ)$/i.exec(s);
+  if (m) {
+    const ph = m[1].toLowerCase();
+    const BOOL = [
+      [/geo .*home|home geo|made .*home|at home/, 'txn.geo_is_home'],
+      [/payee .*(?:new|never paid)|new payee|never paid/, 'counterparty.is_new'],
+      [/confirmed|fraudster/, 'counterparty.confirmed_fraud'],
+      [/login (?:worked|succeeded|was successful)|log ?in worked/, 'event.success'],
+    ];
+    const hit = BOOL.find(([re]) => re.test(ph));
+    if (hit) return { fact: hit[1], op: 'eq', value: parseValue(m[2], hit[1], ctx) };
+  }
+  if (/\b(?:card was used|used the card|card (?:payment )?was made|it was made|paid|it'?s made) online\b/.test(low) && !/not|one of|none of/.test(low)) {
+    return { fact: 'event.entry_mode', op: 'eq', value: 'ONLINE' };
+  }
+  if (/\b(?:card was used|used the card|paid|made) (?:at a point of sale|in person|in a shop|at a pos terminal)\b/.test(low) && !/not|one of|none of/.test(low)) {
+    return { fact: 'event.entry_mode', op: 'eq', value: 'POS' };
+  }
   if (/^(?:it'?s|it is|this is|the event is) (?:an? )?(transfer|mfs cash-?out|cash-?out|card payment|bill payment|login|salary credit|incoming remittance)\b/.test(low) && !/never paid|new payee|payee (?:they|this customer)/.test(low)) {
     m = /^(?:it'?s|it is|this is|the event is) (?:an? )?([a-z -]+)/.exec(low);
     return { fact: 'event.type', op: 'eq', value: parseValue(m[1], 'event.type', ctx) };
@@ -454,7 +479,7 @@ function leaf(text, ctx) {
   if (/(?:geo|place|city|location|where .* made)\b.*\b(?:is|was) (?:exactly )?(?:the|their) (?:customer'?s )?(?:usual|home)|made (?:from|in|at) (?:their|the customer'?s) (?:usual |home )(?:city|district|place|geo)?|is at home\b/.test(low) && !/not|other than/.test(low)) {
     return { fact: 'txn.geo_is_home', op: 'eq', value: true };
   }
-  if (/(?:made|is|was) (?:from |in )?(?:somewhere )?(?:outside|away from|other than|not (?:from |in )?)(?:their|the customer'?s) (?:usual|home)/.test(low)) {
+  if (/(?:made|is|was) (?:from |in )?(?:somewhere )?(?:outside|away from|other than|not (?:from |in )?)\s*(?:their|the customer'?s) (?:usual|home)/.test(low)) {
     return { fact: 'txn.geo_is_home', op: 'eq', value: false };
   }
 

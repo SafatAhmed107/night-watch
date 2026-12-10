@@ -7,6 +7,7 @@ const { start, server } = require('./harness');
   fails += await require('./night0.test')(base, { useLlm: process.argv.includes('--llm') });
   fails += await require('./edge.test')(base);
   fails += require('./parser.test');
+  fails += require('./phrasings.test');
   server.close();
   console.log(fails ? `\n${fails} FAILURE(S)` : '\nALL PASSED');
   process.exit(fails ? 1 : 0);

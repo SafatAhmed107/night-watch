@@ -60,7 +60,10 @@ async function decide(raw) {
     }
   }
 
-  return night.submit(ev, canonical(ev));
+  // received_at is network arrival time ("no rule and no pipeline step uses it"); a re-sent
+  // copy of the same event may carry a different one, so it is not part of the payload identity.
+  const { received_at, ...identity } = ev; // eslint-disable-line no-unused-vars
+  return night.submit(ev, canonical(identity));
 }
 
 const server = http.createServer(async (req, res) => {
