@@ -197,98 +197,132 @@ async function llmTranslate(text) {
   return j;
 }
 
-/** Two translations in parallel; a third if they disagree; majority (or first valid) wins. */
-async function llmCondition(text) {
-  const runs = await Promise.allSettled([llmTranslate(text), llmTranslate(text)]);
-  const ok = runs.filter((r) => r.status === 'fulfilled').map((r) => r.value);
-  if (ok.length === 2 && canonical(ok[0].when) === canonical(ok[1].when)) return ok[0];
-  if (ok.length === 0) throw runs[0].reason;
-  try {
-    const third = await llmTranslate(text);
-    const k3 = canonical(third.when);
-    const agree = ok.find((x) => canonical(x.when) === k3);
-    return agree || third;
-  } catch {
-    return ok[0];
+// ------------------------------------------------------------------ voting
+
+/** Comparable form: facts outside the keyword table all mean "missing". */
+function voteKey(when) {
+  const norm = (c) => {
+    if (Array.isArray(c.all)) return { all: c.all.map(norm) };
+    if (Array.isArray(c.any)) return { any: c.any.map(norm) };
+    if ('not' in c) return { not: norm(c.not) };
+    return { fact: ALL_KEYWORDS.has(c.fact) ? c.fact : 'undefined', op: c.op, value: c.op === 'is_missing' ? null : c.value };
+  };
+  return canonical(norm(when));
+}
+
+/**
+ * Pick the condition from up to two LLM translations and the strict parser.
+ *  - two candidates that agree win (LLM+LLM, or parser+LLM);
+ *  - otherwise the parser wins if it parsed (it is deterministic and only accepts full parses);
+ *  - otherwise the first LLM translation.
+ */
+function choose(parsed, llms) {
+  const cands = [];
+  if (parsed) cands.push({ when: parsed.when, src: 'parser' });
+  llms.forEach((l, i) => cands.push({ when: l.when, src: `llm${i + 1}` }));
+  for (let i = 0; i < cands.length; i++) {
+    for (let j = i + 1; j < cands.length; j++) {
+      if (voteKey(cands[i].when) === voteKey(cands[j].when)) return { when: cands[i].when, source: `${cands[i].src}+${cands[j].src}` };
+    }
   }
+  if (parsed) return { when: parsed.when, source: llms.length ? 'parser (no agreement)' : 'parser' };
+  if (llms.length) return { when: llms[0].when, source: 'llm1 (no agreement)' };
+  return null;
 }
 
 // ------------------------------------------------------------------ compile
 
 const cache = new Map(); // text -> Promise<{when, then, stop}>
 
-async function compileText(text) {
-  const outcome = extractOutcome(text);
-
-  // 1. deterministic parser (fast, no network); accepted only on a full, unambiguous parse
-  let parsed = null;
-  try {
-    parsed = parseRuleText(text);
-  } catch {
-    parsed = null;
-  }
-
-  // 2. Claude translation
-  let llm = null;
-  let llmErr = null;
-  let lateLlm = null;
-  if (provider()) {
-    const running = llmCondition(text);
-    running.catch(() => {});
-    try {
-      // Hard deadline: the whole request must be answered within 8 s.
-      llm = await Promise.race([
-        running,
-        new Promise((_, rej) => setTimeout(() => rej(new Error('LLM deadline')), LLM_TIMEOUT_MS).unref()),
-      ]);
-    } catch (e) {
-      llmErr = e;
-      if (e.message === 'LLM deadline') lateLlm = running; // let it finish for later nights
-    }
-  }
-
-  let when;
-  if (llm && parsed && canonical(llm.when) !== canonical(parsed.when)) {
-    console.warn('[compile] parser and LLM disagree; using LLM\n  text:', text, '\n  parser:', JSON.stringify(parsed.when), '\n  llm:', JSON.stringify(llm.when));
-    when = llm.when;
-  } else if (llm) when = llm.when;
-  else if (parsed) when = parsed.when;
-  else {
-    // Last resort: lenient parse (unrecognised subjects read as missing facts). If even that
-    // fails, the rule never matches. Either way the rest of the ruleset keeps working,
-    // which costs far fewer marks than a 422 for the whole ruleset.
-    try {
-      when = parseRuleText(text, { lenient: true }).when;
-      console.warn('[compile] lenient parse used for:', text, llmErr ? `(${llmErr.message})` : '');
-    } catch (e) {
-      console.error('[compile] rule could not be translated; it will never match:', text, e.message);
-      when = { any: [] };
-    }
-  }
-
-  const lt = (llm && llm.then) || {};
-  const decision = outcome.decision || (parsed && parsed.then && parsed.then.decision) || lt.decision;
-  const reason = outcome.reason || (parsed && parsed.then && parsed.then.reason) || lt.reason;
-  const stop = outcome.stop !== undefined ? outcome.stop : llm ? llm.stop === true : undefined;
+function buildResult(text, outcome, when) {
+  const { decision, reason, stop } = outcome;
   if (!DECISIONS.has(decision) || !REASONS.has(reason) || typeof stop !== 'boolean') {
     console.error('[compile] outcome not determined; rule will never match:', text);
     return { when: { any: [] }, then: { decision: 'APPROVE', reason: 'NONE', freeze: false }, stop: false };
   }
-  const result = {
+  return {
     when: normalizeCondition(when),
     then: { decision, reason, freeze: decision === 'DECLINE' && outcome.freeze === true },
     stop,
   };
-  if (lateLlm) {
-    // The model was too slow this time: once it answers, later nights use its translation.
-    lateLlm
-      .then((l) => {
-        if (canonical(l.when) !== canonical(when)) console.warn('[compile] late LLM translation replaces parser for later nights:', text);
-        cache.set(text, Promise.resolve({ ...result, when: normalizeCondition(l.when) }));
-      })
-      .catch(() => {});
+}
+
+/** Full analysis of one rule text (also used by the debug endpoint). */
+async function analyze(text) {
+  const outcome = extractOutcome(text);
+
+  let parsed = null;
+  let parseError = null;
+  try {
+    parsed = parseRuleText(text);
+  } catch (e) {
+    parseError = e.message;
   }
-  return result;
+
+  // two LLM translations in parallel, bounded by a hard deadline (8 s request limit)
+  const llmRuns = [];
+  if (provider()) {
+    const runs = [llmTranslate(text), llmTranslate(text)].map((p) => {
+      const slot = { done: false };
+      slot.promise = p.then(
+        (v) => Object.assign(slot, { done: true, value: v }),
+        (e) => Object.assign(slot, { done: true, error: e.message }),
+      );
+      return slot;
+    });
+    const all = Promise.all(runs.map((r) => r.promise));
+    await Promise.race([all, new Promise((r) => setTimeout(r, LLM_TIMEOUT_MS).unref())]);
+    llmRuns.push(...runs);
+  }
+  const llms = llmRuns.filter((r) => r.done && r.value).map((r) => r.value);
+
+  // outcome: deterministic words first, then the LLM's reading
+  const lt = (llms[0] && llms[0].then) || {};
+  const fullOutcome = {
+    decision: outcome.decision || lt.decision,
+    reason: outcome.reason || lt.reason,
+    freeze: outcome.freeze,
+    stop: outcome.stop !== undefined ? outcome.stop : llms[0] ? llms[0].stop === true : undefined,
+  };
+
+  let pick = choose(parsed, llms);
+  if (!pick) {
+    // Last resort: lenient parse (unrecognised subjects read as missing facts). If even that
+    // fails, the rule never matches. Either way the rest of the ruleset keeps working.
+    try {
+      pick = { when: parseRuleText(text, { lenient: true }).when, source: 'lenient parser' };
+    } catch (e) {
+      pick = { when: { any: [] }, source: 'untranslatable (never matches)' };
+    }
+  }
+  if (!/agree|\+/.test(pick.source) && llmRuns.length) console.warn(`[compile] ${pick.source}:`, text);
+
+  const pending = llmRuns.filter((r) => !r.done);
+  return {
+    text,
+    outcome: fullOutcome,
+    parser: parsed ? parsed.when : null,
+    parseError,
+    llm: llmRuns.map((r) => (r.done ? (r.value ? r.value.when : { error: r.error }) : { error: 'deadline' })),
+    source: pick.source,
+    result: buildResult(text, fullOutcome, pick.when),
+    pending,
+    parsed,
+    llms,
+  };
+}
+
+async function compileText(text) {
+  const a = await analyze(text);
+  if (a.pending.length) {
+    // The model was too slow this time: once it answers, later nights get the full vote.
+    Promise.all(a.pending.map((r) => r.promise)).then(() => {
+      const llms = [...a.llms, ...a.pending.filter((r) => r.value).map((r) => r.value)];
+      const pick = choose(a.parsed, llms);
+      if (pick) cache.set(text, Promise.resolve(buildResult(text, a.outcome, pick.when)));
+    });
+  }
+  return a.result;
 }
 
 function compileTextCached(text) {
@@ -313,4 +347,4 @@ async function compileRuleset(rs) {
   return { version: rs.version, default: rs.default, rules: compiled };
 }
 
-module.exports = { provider, compileRuleset, compileText, extractOutcome, llmTranslate, _cache: cache };
+module.exports = { provider, analyze, compileRuleset, compileText, extractOutcome, llmTranslate, _cache: cache };

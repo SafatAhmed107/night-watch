@@ -74,6 +74,25 @@ const server = http.createServer(async (req, res) => {
       const out = await decide(raw);
       return send(res, out.status, out.body);
     }
+    if (url === '/debug/compile' && req.method === 'POST') {
+      // Translation inspector for testing. Disabled unless DEBUG_TOKEN is set on the host.
+      const token = process.env.DEBUG_TOKEN;
+      if (!token || req.headers['x-debug-token'] !== token) return send(res, 404, { error: 'NOT_FOUND' });
+      const { analyze, provider } = require('./rules/compile');
+      const body = JSON.parse(await readBody(req));
+      const texts = (Array.isArray(body.texts) ? body.texts : []).slice(0, 100).map(String);
+      const results = new Array(texts.length);
+      let next = 0;
+      const worker = async () => {
+        while (next < texts.length) {
+          const i = next++;
+          const a = await analyze(texts[i]);
+          results[i] = { text: a.text, source: a.source, compiled: a.result, parser: a.parser, parseError: a.parseError, llm: a.llm };
+        }
+      };
+      await Promise.all(Array.from({ length: 5 }, worker));
+      return send(res, 200, { provider: provider(), results });
+    }
     if (url === '/' && req.method === 'GET') {
       return send(res, 200, { service: 'night-watch', endpoints: ['GET /health', 'POST /decide'] });
     }
